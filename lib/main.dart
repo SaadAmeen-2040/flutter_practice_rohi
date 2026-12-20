@@ -25,7 +25,7 @@ class MyApp extends StatelessWidget {
           elevation: 0,
           color: Colors.white,
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
+            borderRadius: BorderRadius.circular(16),
           ),
         ),
       ),
@@ -49,6 +49,7 @@ class _MyHomeState extends State<MyHome> {
   );
 
   late final http.Client _client = widget.client ?? http.Client();
+  int _selectedUserId = 1;
   List<PostModel> _posts = [];
   final List<PostModel> _createdPosts = [];
 
@@ -61,7 +62,10 @@ class _MyHomeState extends State<MyHome> {
   }
 
   Future<List<PostModel>> _loadPosts() async {
-    final response = await _client.get(_postsUri);
+    final userId = _selectedUserId;
+    final response = await _client.get(
+      _postsUri.replace(queryParameters: {'userId': '$userId'}),
+    );
     if (response.statusCode != 200) {
       throw StateError('Loading posts failed (${response.statusCode}).');
     }
@@ -69,13 +73,18 @@ class _MyHomeState extends State<MyHome> {
     final data = jsonDecode(response.body) as List<dynamic>;
     final remotePosts = data
         .map((item) => PostModel.fromJson(item as Map<String, dynamic>))
+        .where((post) => post.userId == userId)
         .toList();
-    final createdIds = _createdPosts.map((post) => post.id).toSet();
+    final userCreatedPosts = _createdPosts
+        .where((post) => post.userId == userId)
+        .toList();
+    final createdIds = userCreatedPosts.map((post) => post.id).toSet();
+    final seenIds = <int>{...createdIds};
     final posts = [
-      ..._createdPosts,
-      ...remotePosts.where((post) => !createdIds.contains(post.id)),
+      ...userCreatedPosts,
+      ...remotePosts.where((post) => seenIds.add(post.id)),
     ];
-    if (mounted) {
+    if (mounted && _selectedUserId == userId) {
       setState(() {
         _posts = posts;
       });
@@ -85,11 +94,18 @@ class _MyHomeState extends State<MyHome> {
 
   Future<void> _openCreatePost() async {
     final createdPost = await Navigator.of(context).push<PostModel>(
-      MaterialPageRoute(builder: (_) => CreatePostPage(client: _client)),
+      MaterialPageRoute(
+        builder: (_) =>
+            CreatePostPage(client: _client, userId: _selectedUserId),
+      ),
     );
     if (createdPost == null || !mounted) return;
 
     setState(() {
+      _createdPosts.removeWhere(
+        (post) =>
+            post.userId == createdPost.userId && post.id == createdPost.id,
+      );
       _createdPosts.insert(0, createdPost);
       _posts = [
         createdPost,
@@ -104,13 +120,55 @@ class _MyHomeState extends State<MyHome> {
   Future<void> _openPosts() async {
     await Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (_) => PostsPage(initialPosts: _posts, onRefresh: _loadPosts),
+        builder: (_) => PostsPage(
+          initialPosts: _posts,
+          client: _client,
+          onRefresh: _loadPosts,
+          onPostUpdated: _updatePost,
+          onPostDeleted: _deletePost,
+        ),
       ),
     );
   }
 
+  void _updatePost(PostModel updatedPost) {
+    if (!mounted) return;
+    setState(() {
+      final createdIndex = _createdPosts.indexWhere(
+        (post) =>
+            post.userId == updatedPost.userId && post.id == updatedPost.id,
+      );
+      if (createdIndex >= 0) {
+        _createdPosts[createdIndex] = updatedPost;
+      }
+      _posts = [
+        updatedPost,
+        ..._posts.where((post) => post.id != updatedPost.id),
+      ];
+    });
+  }
+
+  void _deletePost(PostModel deletedPost) {
+    if (!mounted) return;
+    setState(() {
+      _createdPosts.removeWhere(
+        (post) =>
+            post.userId == deletedPost.userId && post.id == deletedPost.id,
+      );
+      _posts = _posts
+          .where(
+            (post) =>
+                post.userId != deletedPost.userId || post.id != deletedPost.id,
+          )
+          .toList();
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
+    final userCreatedPosts = _createdPosts
+        .where((post) => post.userId == _selectedUserId)
+        .toList();
     return Scaffold(
       appBar: AppBar(title: const Text('Postboard'), centerTitle: false),
       body: SafeArea(
@@ -124,45 +182,34 @@ class _MyHomeState extends State<MyHome> {
             ),
             const SizedBox(height: 10),
             Text(
-              'Create something new or browse the community feed.',
+              'Viewing posts for user $_selectedUserId.',
               style: Theme.of(context).textTheme.bodyLarge
                   ?.copyWith(color: Colors.black54),
             ),
             const SizedBox(height: 24),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(20),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 52,
-                      height: 52,
-                      decoration: BoxDecoration(
-                        color: Theme.of(context).colorScheme.primaryContainer,
-                        borderRadius: BorderRadius.circular(16),
-                      ),
-                      child: Icon(
-                        Icons.article_outlined,
-                        color: Theme.of(context).colorScheme.primary,
-                      ),
-                    ),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '${_posts.length}',
-                            style: Theme.of(context).textTheme.headlineMedium
-                                ?.copyWith(fontWeight: FontWeight.bold),
-                          ),
-                          const Text('posts loaded this session'),
-                        ],
-                      ),
-                    ),
-                  ],
+            DropdownButtonFormField<int>(
+              key: const Key('userSelector'),
+              initialValue: _selectedUserId,
+              decoration: const InputDecoration(
+                labelText: 'Select user',
+                border: OutlineInputBorder(),
+              ),
+              items: List.generate(
+                10,
+                (index) => DropdownMenuItem(
+                  value: index + 1,
+                  child: Text('User ${index + 1}'),
                 ),
               ),
+              onChanged: (userId) {
+                if (userId == null) return;
+                setState(() {
+                  _selectedUserId = userId;
+                  _posts = _createdPosts
+                      .where((post) => post.userId == userId)
+                      .toList();
+                });
+              },
             ),
             const SizedBox(height: 16),
             _HomeActionCard(
@@ -180,6 +227,48 @@ class _MyHomeState extends State<MyHome> {
               subtitle: 'Explore posts and their details',
               onTap: _openPosts,
             ),
+            if (userCreatedPosts.isNotEmpty) ...[
+              const SizedBox(height: 24),
+              Text(
+                'Your latest post',
+                style: Theme.of(context).textTheme.titleMedium
+                    ?.copyWith(fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 8),
+              Card(
+                child: ListTile(
+                  key: Key('createdPost-${userCreatedPosts.first.id}'),
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 12,
+                  ),
+                  title: Text(
+                    userCreatedPosts.first.title,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      userCreatedPosts.first.body,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  trailing: const Icon(Icons.chevron_right_rounded),
+                  onTap: () => Navigator.of(context).push<void>(
+                    MaterialPageRoute(
+                      builder: (_) => PostDetailPage(
+                        post: userCreatedPosts.first,
+                        client: _client,
+                        onPostUpdated: _updatePost,
+                        onPostDeleted: _deletePost,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),
@@ -250,9 +339,10 @@ class _HomeActionCard extends StatelessWidget {
 }
 
 class CreatePostPage extends StatefulWidget {
-  const CreatePostPage({super.key, required this.client});
+  const CreatePostPage({super.key, required this.client, required this.userId});
 
   final http.Client client;
+  final int userId;
 
   @override
   State<CreatePostPage> createState() => _CreatePostPageState();
@@ -286,7 +376,7 @@ class _CreatePostPageState extends State<CreatePostPage> {
         _postsUri,
         headers: const {'Content-Type': 'application/json; charset=UTF-8'},
         body: jsonEncode({
-          'userId': 1,
+          'userId': widget.userId,
           'title': _titleController.text.trim(),
           'body': _bodyController.text.trim(),
         }),
@@ -316,7 +406,6 @@ class _CreatePostPageState extends State<CreatePostPage> {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(title: const Text('Create post')),
       body: SafeArea(
@@ -325,23 +414,6 @@ class _CreatePostPageState extends State<CreatePostPage> {
           child: ListView(
             padding: const EdgeInsets.all(20),
             children: [
-              Container(
-                padding: const EdgeInsets.all(18),
-                decoration: BoxDecoration(
-                  color: colorScheme.primaryContainer,
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Row(
-                  children: [
-                    Icon(Icons.lightbulb_outline, color: colorScheme.primary),
-                    const SizedBox(width: 12),
-                    const Expanded(
-                      child: Text('A clear title helps people find your post.'),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 24),
               Text(
                 'What would you like to share?',
                 style: Theme.of(context).textTheme.titleLarge
@@ -406,11 +478,17 @@ class PostsPage extends StatefulWidget {
   const PostsPage({
     super.key,
     required this.initialPosts,
+    required this.client,
     required this.onRefresh,
+    required this.onPostUpdated,
+    required this.onPostDeleted,
   });
 
   final List<PostModel> initialPosts;
+  final http.Client client;
   final Future<List<PostModel>> Function() onRefresh;
+  final ValueChanged<PostModel> onPostUpdated;
+  final ValueChanged<PostModel> onPostDeleted;
 
   @override
   State<PostsPage> createState() => _PostsPageState();
@@ -487,17 +565,14 @@ class _PostsPageState extends State<PostsPage> {
           : Column(
               children: [
                 if (_errorMessage != null)
-                  MaterialBanner(
-                    backgroundColor: Theme.of(context)
-                        .colorScheme
-                        .errorContainer,
-                    content: Text(_errorMessage!),
-                    actions: [
-                      TextButton(
-                        onPressed: _loading ? null : _refreshPosts,
-                        child: const Text('Retry'),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                    child: Text(
+                      _errorMessage!,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.error,
                       ),
-                    ],
+                    ),
                   ),
                 Expanded(
                   child: RefreshIndicator(
@@ -559,7 +634,12 @@ class _PostsPageState extends State<PostsPage> {
                             trailing: const Icon(Icons.chevron_right_rounded),
                             onTap: () => Navigator.of(context).push<void>(
                               MaterialPageRoute(
-                                builder: (_) => PostDetailPage(post: post),
+                                builder: (_) => PostDetailPage(
+                                  post: post,
+                                  client: widget.client,
+                                  onPostUpdated: widget.onPostUpdated,
+                                  onPostDeleted: widget.onPostDeleted,
+                                ),
                               ),
                             ),
                           ),
@@ -607,10 +687,176 @@ class _PostsMessage extends StatelessWidget {
   }
 }
 
-class PostDetailPage extends StatelessWidget {
-  const PostDetailPage({super.key, required this.post});
+class PostDetailPage extends StatefulWidget {
+  const PostDetailPage({
+    super.key,
+    required this.post,
+    required this.client,
+    required this.onPostUpdated,
+    required this.onPostDeleted,
+  });
 
   final PostModel post;
+  final http.Client client;
+  final ValueChanged<PostModel> onPostUpdated;
+  final ValueChanged<PostModel> onPostDeleted;
+
+  @override
+  State<PostDetailPage> createState() => _PostDetailPageState();
+}
+
+class _PostDetailPageState extends State<PostDetailPage> {
+  late PostModel _post = widget.post;
+  bool _working = false;
+
+  Uri get _postUri =>
+      Uri.parse('https://jsonplaceholder.typicode.com/posts/${_post.id}');
+
+  Future<void> _editPost(String method) async {
+    final titleController = TextEditingController(text: _post.title);
+    final bodyController = TextEditingController(text: _post.body);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('$method post'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: titleController,
+              decoration: const InputDecoration(labelText: 'Title'),
+            ),
+            TextField(
+              controller: bodyController,
+              decoration: const InputDecoration(labelText: 'Post'),
+              maxLines: 3,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: Text(method),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) {
+      titleController.dispose();
+      bodyController.dispose();
+      return;
+    }
+
+    final title = titleController.text.trim();
+    final body = bodyController.text.trim();
+    titleController.dispose();
+    bodyController.dispose();
+    if (title.isEmpty || body.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Title and post are required')),
+        );
+      }
+      return;
+    }
+
+    setState(() => _working = true);
+    try {
+      final payload = method == 'PUT'
+          ? {
+              'userId': _post.userId,
+              'id': _post.id,
+              'title': title,
+              'body': body,
+            }
+          : {'title': title, 'body': body};
+      final response = method == 'PUT'
+          ? await widget.client.put(
+              _postUri,
+              headers: const {
+                'Content-Type': 'application/json; charset=UTF-8',
+              },
+              body: jsonEncode(payload),
+            )
+          : await widget.client.patch(
+              _postUri,
+              headers: const {
+                'Content-Type': 'application/json; charset=UTF-8',
+              },
+              body: jsonEncode(payload),
+            );
+      if (response.statusCode != 200) {
+        throw StateError('$method failed (${response.statusCode}).');
+      }
+
+      final updatedPost = PostModel(
+        userId: _post.userId,
+        id: _post.id,
+        title: title,
+        body: body,
+      );
+      if (!mounted) return;
+      setState(() {
+        _post = updatedPost;
+      });
+      widget.onPostUpdated(updatedPost);
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Post updated with $method')));
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not update post: $error')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
+
+  Future<void> _deletePost() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Delete post'),
+        content: const Text('Remove this post?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('DELETE'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) return;
+
+    setState(() => _working = true);
+    try {
+      final response = await widget.client.delete(_postUri);
+      if (response.statusCode != 200 &&
+          response.statusCode != 202 &&
+          response.statusCode != 204) {
+        throw StateError('DELETE failed (${response.statusCode}).');
+      }
+      widget.onPostDeleted(_post);
+      if (mounted) Navigator.of(context).pop();
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not delete post: $error')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _working = false);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -629,22 +875,44 @@ class PostDetailPage extends StatelessWidget {
                     spacing: 8,
                     runSpacing: 8,
                     children: [
-                      Chip(label: Text('Post #${post.id}')),
-                      Chip(label: Text('User #${post.userId}')),
+                      Chip(label: Text('Post #${_post.id}')),
+                      Chip(label: Text('User #${_post.userId}')),
                     ],
                   ),
                   const SizedBox(height: 16),
                   Text(
-                    post.title,
+                    _post.title,
                     style: Theme.of(context).textTheme.headlineSmall
                         ?.copyWith(fontWeight: FontWeight.w800),
                   ),
                   const SizedBox(height: 20),
                   Text(
-                    post.body,
+                    _post.body,
                     style: Theme.of(context).textTheme.bodyLarge
                         ?.copyWith(height: 1.6),
                   ),
+                  const SizedBox(height: 24),
+                  if (_working)
+                    const Center(child: CircularProgressIndicator())
+                  else
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.tonal(
+                          onPressed: () => _editPost('PUT'),
+                          child: const Text('PUT'),
+                        ),
+                        FilledButton.tonal(
+                          onPressed: () => _editPost('PATCH'),
+                          child: const Text('PATCH'),
+                        ),
+                        OutlinedButton(
+                          onPressed: _deletePost,
+                          child: const Text('DELETE'),
+                        ),
+                      ],
+                    ),
                 ],
               ),
             ),
